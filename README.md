@@ -1,3 +1,24 @@
+## Multi-Agent Guardrails & Routing Enhancements (Fork Highlights)
+
+> 本仓库基于开源项目 **[salesforce-misc/crm-agent-bench](https://github.com/salesforce-misc/crm-agent-bench)**（Apache-2.0）进行 **Multi-Agent 护栏中间件与多专家路由治理** 扩展，原始基准框架、任务契约与评测协议归原作者 Salesforce, Inc. 所有。
+
+![CRM Agent Multi-Turn Evaluation Pass Rate](docs/assets/05-crm-agent-bench-pass-rate.png)
+
+### 核心改造点
+
+- **写前归属权硬拦截（[`src/harness/guardrails.py`](src/harness/guardrails.py)）**：在受保护的写工具执行前自动回溯对话中的身份核验与归属查询记录；未验明身份或目标记录不在当前用户本人名下时，在工具执行前直接拦截（零后端脏写入），并返回结构化原因与查权指引。
+- **枚举入参前置校验 & 结构化纠错引导（[`src/harness/guardrails.py`](src/harness/guardrails.py)）**：拦截非法枚举入参；当后端工具返回错误时自动附加参数格式提示与可用只读查询工具列表，辅助 Agent 自修复。
+- **会话能力组锁定 & 配置化越界拒答（[`src/harness/graph_agent.py`](src/harness/graph_agent.py)）**：首次进入业务能力组后在会话路由状态中锁定候选范围，防止多轮跨组串台；越界请求直接按组级配置输出明确范围说明并跳过冗余停滞审计。
+- **工具感知路由 & 防打转升级审计（[`src/harness/graph_agent.py`](src/harness/graph_agent.py)）**：路由分类器可见各专家节点挂载工具，面对同时包含查询与写操作的复合请求优先命中覆盖完整工具的专家；检测连续多轮无有效工具推进的相似回复，触发全局升级审计与带建议工具重跑。
+- **v2 业务域配置与回归单测**：新增 9 域 `src/agents/*_v2.yaml` 配置与 [`tests/test_harness_guardrails.py`](tests/test_harness_guardrails.py) 单元测试。
+
+### 实测结果摘要（四域 207 题多轮有状态回归）
+
+- **全量 207 题（Sales 18 / Field Service 23 / Payments 73 / Travel 93）**：严格通过数 **195 → 197**，有效通过率（Effective）**94.66% → 96.57%（+1.91 pp）**，端到端通过率（End-to-End）**94.20% → 95.17%**；后续两道回退题定向修复复测 **7/7** 全过。
+- **共同题集（Sales + Field Service 41 题）**：三次全量实测严格通过数 **39/41（95.12%）→ 40/41（97.56%）→ 41/41（100%）**。
+
+---
+
 <p align="center">
   <a href="https://www.salesforce.com/"><img src="docs/assets/salesforce_logo.svg" alt="Salesforce" width="120"></a>
 </p>

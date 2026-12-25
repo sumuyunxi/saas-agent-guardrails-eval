@@ -17,7 +17,11 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
-from harness.exceptions import HallucinatedToolError
+from harness.guardrails import (
+    GuardrailsConfig,
+    execute_tool_call,
+    require_registered_tool,
+)
 from harness.llm.base import LLMClient
 from harness.models import AgentEvent, AgentResponse, ChatMessage, Role
 from harness.tools.registry import ToolRegistry
@@ -36,6 +40,7 @@ class AgentLoop:
         max_iterations: int = 10,
         temperature: float = 0.0,
         max_tokens: int = 16384,
+        guardrails: GuardrailsConfig | None = None,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -43,6 +48,7 @@ class AgentLoop:
         self.max_iterations = max_iterations
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.guardrails = guardrails
 
     async def run(
         self,
@@ -59,6 +65,7 @@ class AgentLoop:
             AgentResponse with final content and tool call log.
         """
         messages = self._build_initial_messages(user_message, history)
+        turn_start = len(messages)
         tool_defs = self.tools.get_definitions() if len(self.tools) > 0 else None
         tool_calls_made: list[dict[str, Any]] = []
 
@@ -75,6 +82,7 @@ class AgentLoop:
                     content=response.content or "",
                     tool_calls_made=tool_calls_made,
                     iterations=iteration + 1,
+                    tool_messages=messages[turn_start:] if self.guardrails else [],
                 )
 
             # Append assistant message with tool calls
@@ -88,31 +96,12 @@ class AgentLoop:
 
             # Execute each tool call and append results
             for tc in response.tool_calls:
-                # Parity with the Burr engine: a call to a tool that isn't wired
-                # to this node is a model hallucination, not an infra fault.
-                # Surface it as a structured error the analyzer grades as a task
-                # failure rather than silently returning an error result.
-                if tc.name not in self.tools._tools:
-                    raise HallucinatedToolError(
-                        f"Tool '{tc.name}' not found in available tools. "
-                        f"Available tools: {', '.join(sorted(self.tools.tool_names))}"
-                    )
-                logger.info("Executing tool: %s(%s)", tc.name, tc.arguments)
-                execution = await self.tools.execute_with_status(tc.name, tc.arguments)
-                result = execution.result
-                messages.append(
-                    ChatMessage(
-                        role=Role.TOOL, content=result, tool_call_id=tc.id, name=tc.name
-                    )
+                message, executed = await execute_tool_call(
+                    self.tools, tc, messages, self.guardrails
                 )
-                tool_calls_made.append(
-                    {
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                        "result": result,
-                        "ok": execution.ok,
-                    }
-                )
+                messages.append(message)
+                if executed is not None:
+                    tool_calls_made.append(executed)
 
         # Max iterations reached — return last content
         logger.warning("Max iterations (%d) reached", self.max_iterations)
@@ -121,6 +110,7 @@ class AgentLoop:
             or "I've reached the maximum number of reasoning steps.",
             tool_calls_made=tool_calls_made,
             iterations=self.max_iterations,
+            tool_messages=messages[turn_start:] if self.guardrails else [],
         )
 
     async def stream(
@@ -139,7 +129,6 @@ class AgentLoop:
         """
         messages = self._build_initial_messages(user_message, history)
         tool_defs = self.tools.get_definitions() if len(self.tools) > 0 else None
-        tool_calls_made: list[dict[str, Any]] = []
 
         for iteration in range(self.max_iterations):
             # Use non-streaming for tool-call iterations (simpler accumulation),
@@ -166,31 +155,14 @@ class AgentLoop:
             )
 
             for tc in response.tool_calls:
-                # Parity with the Burr engine (see run()): reject hallucinated
-                # tools as a model fault instead of executing an unknown name.
-                if tc.name not in self.tools._tools:
-                    raise HallucinatedToolError(
-                        f"Tool '{tc.name}' not found in available tools. "
-                        f"Available tools: {', '.join(sorted(self.tools.tool_names))}"
-                    )
+                require_registered_tool(self.tools, tc.name)
                 yield AgentEvent(type="tool_call", tool_call=tc, tool_name=tc.name)
-                execution = await self.tools.execute_with_status(tc.name, tc.arguments)
-                result = execution.result
-                messages.append(
-                    ChatMessage(
-                        role=Role.TOOL, content=result, tool_call_id=tc.id, name=tc.name
-                    )
+                message, _ = await execute_tool_call(
+                    self.tools, tc, messages, self.guardrails
                 )
+                messages.append(message)
                 yield AgentEvent(
-                    type="tool_result", tool_name=tc.name, tool_result=result
-                )
-                tool_calls_made.append(
-                    {
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                        "result": result,
-                        "ok": execution.ok,
-                    }
+                    type="tool_result", tool_name=tc.name, tool_result=message.content
                 )
 
         yield AgentEvent(

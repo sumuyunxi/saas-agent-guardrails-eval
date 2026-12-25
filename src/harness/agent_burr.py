@@ -29,7 +29,7 @@ from collections.abc import AsyncIterator
 
 from burr.core import ApplicationBuilder, State, action, when
 
-from harness.exceptions import HallucinatedToolError
+from harness.guardrails import GuardrailsConfig, execute_tool_call
 from harness.llm.base import LLMClient
 from harness.models import AgentEvent, AgentResponse, ChatMessage, Role
 from harness.tools.registry import ToolRegistry
@@ -54,6 +54,7 @@ class AgentLoopBurr:
         max_iterations: int = 10,
         temperature: float = 0.0,
         max_tokens: int = 16384,
+        guardrails: GuardrailsConfig | None = None,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -61,6 +62,7 @@ class AgentLoopBurr:
         self.max_iterations = max_iterations
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.guardrails = guardrails
 
     # -- Burr graph construction ------------------------------------------------
 
@@ -109,15 +111,6 @@ class AgentLoopBurr:
                     done=True,
                 )
 
-            # Record the assistant turn (with its tool calls) before executing.
-            messages = state["messages"] + [
-                ChatMessage(
-                    role=Role.ASSISTANT,
-                    tool_calls=response.tool_calls,
-                    content=response.content,
-                )
-            ]
-
             if llm_calls >= max_iterations:
                 # Budget exhausted: we can't afford another reasoning call to
                 # consume the tool results, so stop here (mirrors AgentLoop).
@@ -125,7 +118,6 @@ class AgentLoopBurr:
                 return state.update(
                     llm_calls=llm_calls,
                     iterations=llm_calls,
-                    messages=messages,
                     final_content=response.content
                     or "I've reached the maximum number of reasoning steps.",
                     pending_tool_calls=[],
@@ -134,7 +126,14 @@ class AgentLoopBurr:
 
             return state.update(
                 llm_calls=llm_calls,
-                messages=messages,
+                messages=state["messages"]
+                + [
+                    ChatMessage(
+                        role=Role.ASSISTANT,
+                        tool_calls=response.tool_calls,
+                        content=response.content,
+                    )
+                ],
                 pending_tool_calls=response.tool_calls,
                 done=False,
             )
@@ -148,30 +147,12 @@ class AgentLoopBurr:
             messages = list(state["messages"])
             made = list(state["tool_calls_made"])
             for tc in state["pending_tool_calls"]:
-                # A call to a tool that isn't wired to this node is a model
-                # hallucination, not an infra fault. Surface it as a structured
-                # error the analyzer grades as a task failure.
-                if tc.name not in tools._tools:
-                    raise HallucinatedToolError(
-                        f"Tool '{tc.name}' not found in available tools. "
-                        f"Available tools: {', '.join(sorted(tools.tool_names))}"
-                    )
-                logger.info("Executing tool: %s(%s)", tc.name, tc.arguments)
-                execution = await tools.execute_with_status(tc.name, tc.arguments)
-                result = execution.result
-                messages.append(
-                    ChatMessage(
-                        role=Role.TOOL, content=result, tool_call_id=tc.id, name=tc.name
-                    )
+                message, executed = await execute_tool_call(
+                    tools, tc, messages, self.guardrails
                 )
-                made.append(
-                    {
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                        "result": result,
-                        "ok": execution.ok,
-                    }
-                )
+                messages.append(message)
+                if executed is not None:
+                    made.append(executed)
             return state.update(
                 messages=messages, tool_calls_made=made, pending_tool_calls=[]
             )
@@ -223,6 +204,9 @@ class AgentLoopBurr:
             content=state["final_content"] or "",
             tool_calls_made=list(state["tool_calls_made"]),
             iterations=state["iterations"],
+            tool_messages=(
+                state["messages"][2 + len(history or []) :] if self.guardrails else []
+            ),
         )
 
     async def stream(
@@ -239,19 +223,19 @@ class AgentLoopBurr:
         :meth:`AgentLoop.stream`.
         """
         app = self._build_app(user_message, history)
-        emitted_results = 0
+        pending_count = 0
         async for act, _result, state in app.aiterate(halt_after=["finish"]):
             if act.name == "reason":
-                for tc in state["pending_tool_calls"]:
+                pending = state["pending_tool_calls"]
+                pending_count = len(pending)
+                for tc in pending:
                     yield AgentEvent(type="tool_call", tool_call=tc, tool_name=tc.name)
             elif act.name == "execute_tools":
-                made = state["tool_calls_made"]
-                for entry in made[emitted_results:]:
+                for message in state["messages"][-pending_count:]:
                     yield AgentEvent(
                         type="tool_result",
-                        tool_name=entry["name"],
-                        tool_result=entry["result"],
+                        tool_name=message.name,
+                        tool_result=message.content,
                     )
-                emitted_results = len(made)
             elif act.name == "finish":
                 yield AgentEvent(type="final", content=state["final_content"] or "")

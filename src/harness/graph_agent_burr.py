@@ -32,4 +32,5 @@ class GraphAgentBurr(GraphAgent):
             max_iterations=node_cfg.max_iterations,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
+            guardrails=self.guardrails,
         )

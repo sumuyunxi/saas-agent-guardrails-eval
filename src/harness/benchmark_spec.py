@@ -302,12 +302,13 @@ def validate_manifest(
             f"expected {sorted(expected_task_files)}, got {sorted(actual_task_files)}"
         )
     expected_agent_files = {f"{domain}.yaml" for domain in CANONICAL_DOMAINS}
+    optional_agent_files = {f"{domain}_v2.yaml" for domain in CANONICAL_DOMAINS}
     actual_agent_files = {
         path.name for path in (REPO_ROOT / "src" / "agents").glob("*.yaml")
-    }
+    } - optional_agent_files
     if actual_agent_files != expected_agent_files:
         errors.append(
-            "src/agents must contain exactly one YAML per domain: "
+            "src/agents must contain one canonical YAML per domain and may also include _v2 variants: "
             f"expected {sorted(expected_agent_files)}, got {sorted(actual_agent_files)}"
         )
 

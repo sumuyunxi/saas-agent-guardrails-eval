@@ -23,6 +23,13 @@ class ToolCall(BaseModel):
     arguments: dict[str, Any]
 
 
+class RoutingState(BaseModel, frozen=True):
+    """Graph router state carried between turns of one conversation."""
+
+    topic: str
+    locked_capability_group: str | None = None
+
+
 class ChatMessage(BaseModel):
     """A single message in the conversation."""
 
@@ -31,6 +38,10 @@ class ChatMessage(BaseModel):
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     name: str | None = None
+    escalations: int = Field(default=0, exclude=True)
+    routing_state: RoutingState | None = Field(default=None, exclude=True)
+    raw_tool_result: str | None = Field(default=None, exclude=True)
+    tool_blocked: bool = Field(default=False, exclude=True)
 
 
 class ToolDefinition(BaseModel):
@@ -80,6 +91,20 @@ class StreamChunk(BaseModel):
     usage: dict[str, int] | None = None
 
 
+class AgentResponse(BaseModel):
+    """Final agent response after ReAct loop completes."""
+
+    content: str
+    tool_calls_made: list[dict[str, Any]] = Field(default_factory=list)
+    iterations: int = 0
+    topic: str | None = None
+    handoffs: list[str] = Field(default_factory=list)
+    tool_messages: list[ChatMessage] = Field(default_factory=list, exclude=True)
+    escalations: int = Field(default=0, exclude=True)
+    routing_state: RoutingState | None = Field(default=None, exclude=True)
+    end_conversation: bool = Field(default=False, exclude=True)
+
+
 class AgentEvent(BaseModel):
     """An event emitted during agent execution."""
 
@@ -90,13 +115,4 @@ class AgentEvent(BaseModel):
     tool_args: dict[str, Any] | None = None
     tool_result: str | None = None
     error: str | None = None
-
-
-class AgentResponse(BaseModel):
-    """Final agent response after ReAct loop completes."""
-
-    content: str
-    tool_calls_made: list[dict[str, Any]] = Field(default_factory=list)
-    iterations: int = 0
-    topic: str | None = None
-    handoffs: list[str] = Field(default_factory=list)
+    response: AgentResponse | None = Field(default=None, exclude=True)

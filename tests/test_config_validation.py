@@ -276,13 +276,16 @@ def _domain_tool_names(domain_name: str) -> set[str]:
 
 
 def test_every_domain_with_an_agent_config_is_covered():
-    """Exactly one canonical agent and task YAML must exist per domain."""
+    """Each domain has a canonical agent, a v2 variant, and a canonical task YAML."""
     import harness.tools.domains  # noqa: F401
     from harness.tools.environment import DOMAIN_REGISTRY
 
     assert set(DOMAIN_REGISTRY) == set(_CANONICAL_DOMAINS)
-    assert {path.name for path in _AGENTS_DIR.glob("*.yaml")} == {
-        f"{domain}.yaml" for domain in _CANONICAL_DOMAINS
+    agent_configs = {path.name for path in _AGENTS_DIR.glob("*.yaml")}
+    assert agent_configs == {
+        f"{domain}{suffix}.yaml"
+        for domain in _CANONICAL_DOMAINS
+        for suffix in ("", "_v2")
     }
     assert {path.name for path in _TASKS_DIR.glob("*.yaml")} == {
         f"{domain}.yaml" for domain in _CANONICAL_DOMAINS

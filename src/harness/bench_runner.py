@@ -551,7 +551,15 @@ async def run_task(
 
         # Update history
         history.append(ChatMessage(role=Role.USER, content=user_message))
-        history.append(ChatMessage(role=Role.ASSISTANT, content=agent_content))
+        history.extend(getattr(response, "tool_messages", []))
+        history.append(
+            ChatMessage(
+                role=Role.ASSISTANT,
+                content=agent_content,
+                escalations=getattr(response, "escalations", 0),
+                routing_state=getattr(response, "routing_state", None),
+            )
+        )
 
         # Track topics and handoffs
         topic = getattr(response, "topic", None)
@@ -571,6 +579,10 @@ async def run_task(
                 "handoffs": turn_handoffs,
             }
         )
+
+        if getattr(response, "end_conversation", False):
+            trace.stopped = True
+            break
 
         # User simulator responds — also bounded by the task deadline.
         try:

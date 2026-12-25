@@ -138,6 +138,57 @@ def _build_parameters_schema(func: Callable) -> dict[str, Any]:
     return schema
 
 
+def _enrich_parameters_schema(
+    schema: dict[str, Any],
+    parameters: dict[str, Any],
+    arg_descriptions: dict[str, str],
+    *,
+    variadic_keyword: str | None,
+) -> dict[str, Any]:
+    overrides = parameters.get("properties", {})
+    if not isinstance(overrides, dict) or not isinstance(arg_descriptions, dict):
+        raise ValueError("parameters.properties and arg_descriptions must be mappings")
+    properties = schema["properties"].copy()
+    if variadic_keyword:
+        properties.pop(variadic_keyword)
+    for name in dict.fromkeys((*overrides, *arg_descriptions)):
+        if not isinstance(name, str) or (
+            name not in properties and variadic_keyword is None
+        ):
+            raise ValueError(f"Unknown parameter {name!r}")
+        override = overrides.get(name, {})
+        if not isinstance(override, dict):
+            raise ValueError(f"Parameter schema for {name!r} must be a mapping")
+        prop = {**properties.get(name, {"type": "string"}), **override}
+        if name in arg_descriptions:
+            prop["description"] = arg_descriptions[name]
+        if "description" in prop and not isinstance(prop["description"], str):
+            raise ValueError(f"Parameter description for {name!r} must be a string")
+        items = prop.get("items")
+        enum_schemas = [(name, prop)]
+        if prop.get("type") == "array" and isinstance(items, dict):
+            enum_schemas.append((f"{name}.items", items))
+        for enum_path, enum_schema in enum_schemas:
+            if "enum" in enum_schema and (
+                not isinstance(enum_schema["enum"], list) or not enum_schema["enum"]
+            ):
+                raise ValueError(f"Enum for {enum_path!r} must be a non-empty list")
+        properties[name] = prop
+    enriched = {**schema, **parameters, "properties": properties}
+    if variadic_keyword and "required" not in parameters:
+        enriched["required"] = [
+            name for name in schema.get("required", []) if name != variadic_keyword
+        ]
+    required = enriched.get("required", [])
+    if not isinstance(required, list) or any(
+        not isinstance(name, str) or name not in properties for name in required
+    ):
+        raise ValueError("parameters.required must list known schema properties")
+    if not required and "required" not in parameters:
+        enriched.pop("required", None)
+    return enriched
+
+
 class ToolRegistry:
     """Registry for agent tools backed by Python functions."""
 
@@ -149,6 +200,10 @@ class ToolRegistry:
         func: Callable,
         name: str | None = None,
         description: str | None = None,
+        *,
+        parameters: dict[str, Any] | None = None,
+        arg_descriptions: dict[str, str] | None = None,
+        read_only_lookup: bool = False,
     ) -> None:
         """Register a function as a tool.
 
@@ -156,6 +211,9 @@ class ToolRegistry:
             func: The Python function to register.
             name: Tool name (defaults to function name).
             description: Tool description (defaults to docstring first line).
+            parameters: JSON Schema overrides for the inferred parameter schema.
+            arg_descriptions: Per-argument descriptions, applied after schema overrides.
+            read_only_lookup: Whether this tool can be suggested for error repair.
         """
         # `functools.partial` and other callables lack ``__name__``; fall back to
         # a stable placeholder so registration never raises on an exotic callable.
@@ -165,11 +223,33 @@ class ToolRegistry:
             or (inspect.getdoc(func) or "").split("\n")[0]
             or f"Tool: {tool_name}"
         )
+        schema = _build_parameters_schema(func)
+        if parameters is not None or arg_descriptions is not None:
+            try:
+                if parameters is not None and not isinstance(parameters, dict):
+                    raise ValueError("parameters must be a mapping")
+                schema = _enrich_parameters_schema(
+                    schema,
+                    parameters if parameters is not None else {},
+                    arg_descriptions if arg_descriptions is not None else {},
+                    variadic_keyword=next(
+                        (
+                            param.name
+                            for param in inspect.signature(func).parameters.values()
+                            if param.kind is inspect.Parameter.VAR_KEYWORD
+                        ),
+                        None,
+                    ),
+                )
+            except ValueError as exc:
+                raise ValueError(f"Tool {tool_name!r}: {exc}") from exc
+
         self._tools[tool_name] = _RegisteredTool(
             func=func,
             name=tool_name,
             description=tool_desc,
-            parameters=_build_parameters_schema(func),
+            parameters=schema,
+            read_only_lookup=read_only_lookup,
         )
         logger.debug("Registered tool: %s", tool_name)
 
@@ -256,6 +336,17 @@ class ToolRegistry:
     def tool_names(self) -> list[str]:
         return list(self._tools.keys())
 
+    @property
+    def lookup_tool_names(self) -> list[str]:
+        return [name for name, tool in self._tools.items() if tool.read_only_lookup]
+
+    def parameter_descriptions(self, name: str) -> dict[str, str]:
+        return {
+            argument: schema["description"]
+            for argument, schema in self._tools[name].parameters["properties"].items()
+            if "description" in schema
+        }
+
     def __len__(self) -> int:
         return len(self._tools)
 
@@ -263,12 +354,18 @@ class ToolRegistry:
 class _RegisteredTool:
     """Internal representation of a registered tool."""
 
-    __slots__ = ("description", "func", "name", "parameters")
+    __slots__ = ("description", "func", "name", "parameters", "read_only_lookup")
 
     def __init__(
-        self, func: Callable, name: str, description: str, parameters: dict[str, Any]
+        self,
+        func: Callable,
+        name: str,
+        description: str,
+        parameters: dict[str, Any],
+        read_only_lookup: bool,
     ) -> None:
         self.func = func
         self.name = name
         self.description = description
         self.parameters = parameters
+        self.read_only_lookup = read_only_lookup

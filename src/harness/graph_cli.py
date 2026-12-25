@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from harness.graph_agent import GraphAgent, NodeConfig
+from harness.guardrails import GuardrailsConfig
 from harness.models import AgentEvent, ChatMessage, Role
 from harness.tools.registry import ToolRegistry
 from harness.tools.stubs import stub_response
@@ -72,6 +73,9 @@ def _load_graph_config(config_path: str | None) -> dict[str, Any]:
             tools:
               - name: get_invoice
                 description: "Look up an invoice by ID"
+                read_only_lookup: true
+                arg_descriptions:
+                  invoice_id: "Identifier printed on the invoice."
               - name: check_payment
                 description: "Check payment status"
           support:
@@ -165,47 +169,55 @@ def _build_nodes_from_config(
     if environment is not None:
         master_registry = environment.create_registry()
 
+    def _make_stub(tn: str, td: str) -> Callable[..., Awaitable[str]]:
+        async def stub(**kwargs) -> str:
+            return _stub_response(tn, kwargs, td)
+
+        stub.__name__ = tn
+        return stub
+
     nodes = {}
     for name, node_cfg in config.get("nodes", {}).items():
-        if master_registry is not None:
-            tools = ToolRegistry()
-            missing_tools = []
-            for tool_spec in node_cfg.get("tools", []):
-                tool_name = tool_spec["name"]
-                registered = master_registry.get_registered_tool(tool_name)
-                if registered:
-                    tools.register(
-                        registered.func,
-                        name=registered.name,
-                        description=registered.description,
-                    )
-                else:
-                    missing_tools.append(tool_name)
-            if missing_tools:
-                available = sorted(master_registry.tool_names)
+        tools = ToolRegistry()
+        missing_tools = []
+        for tool_spec in node_cfg.get("tools", []):
+            tool_name = tool_spec["name"]
+            tool_desc = tool_spec.get("description", tool_name)
+            parameters = tool_spec.get("parameters")
+            arg_descriptions = tool_spec.get("arg_descriptions")
+            lookup = tool_spec.get("read_only_lookup", False)
+            if not isinstance(lookup, bool):
                 raise ValueError(
-                    f"Node '{name}' references unknown tools: {missing_tools}. "
-                    f"Available tools in registry: {available}"
+                    f"Tool {tool_name!r}: read_only_lookup must be a boolean"
                 )
-        else:
-            # Existing stub behavior
-            tools = ToolRegistry()
-            for tool_spec in node_cfg.get("tools", []):
-                tool_name = tool_spec["name"]
-                tool_desc = tool_spec.get("description", tool_name)
-
-                def _make_stub(tn: str, td: str) -> Callable[..., Awaitable[str]]:
-                    async def stub(**kwargs) -> str:
-                        return _stub_response(tn, kwargs, td)
-
-                    stub.__name__ = tn
-                    return stub
-
-                tools.register(
-                    _make_stub(tool_name, tool_desc),
-                    description=tool_desc,
-                    name=tool_name,
+            enrich = parameters is not None or arg_descriptions is not None or lookup
+            if master_registry is not None:
+                registered = master_registry.get_registered_tool(tool_name)
+                if registered is None:
+                    missing_tools.append(tool_name)
+                    continue
+                func = registered.func
+                tool_desc = (
+                    tool_spec.get("description", registered.description)
+                    if enrich
+                    else registered.description
                 )
+            else:
+                func = _make_stub(tool_name, tool_desc)
+            tools.register(
+                func,
+                description=tool_desc,
+                name=tool_name,
+                parameters=parameters,
+                arg_descriptions=arg_descriptions,
+                read_only_lookup=lookup,
+            )
+        if master_registry is not None and missing_tools:
+            available = sorted(master_registry.tool_names)
+            raise ValueError(
+                f"Node '{name}' references unknown tools: {missing_tools}. "
+                f"Available tools in registry: {available}"
+            )
 
         nodes[name] = NodeConfig(
             tools=tools,
@@ -234,6 +246,11 @@ def _create_graph_agent(config_path: str | None = None, environment=None):
     # Load (and validate) config first so an explicit bad path fails fast
     # before we construct the LLM client (P0.5).
     config = _load_graph_config(config_path)
+    guardrails = (
+        GuardrailsConfig.model_validate(config["guardrails"])
+        if "guardrails" in config
+        else None
+    )
     # Wrap the agent's LLM client so every downstream call — topic classifier
     # and the per-node ReAct loops, which all share this one instance —
     # accumulates token usage into a single tracker.
@@ -269,6 +286,7 @@ def _create_graph_agent(config_path: str | None = None, environment=None):
             entry_node=entry_node,
             temperature=temperature,
             max_tokens=max_tokens,
+            guardrails=guardrails,
         )
 
     print("[Plain] Multi-node graph agent with simple ReAct loop")
@@ -279,6 +297,7 @@ def _create_graph_agent(config_path: str | None = None, environment=None):
         entry_node=entry_node,
         temperature=temperature,
         max_tokens=max_tokens,
+        guardrails=guardrails,
     )
 
 
@@ -346,20 +365,32 @@ async def _run_interactive(config_path: str | None = None):
         print("\nAgent: ", end="", flush=True)
 
         response_parts: list[str] = []
+        response = None
         try:
             async for event in agent.stream(user_input, history=history):
                 _print_event(event)
                 if event.type in ("text_delta", "final", "node_result"):
                     response_parts.append(event.content or "")
+                if event.response is not None:
+                    response = event.response
         except Exception as e:
             print(f"\n[Error: {e}]")
             continue
 
         history.append(ChatMessage(role=Role.USER, content=user_input))
+        if response:
+            history.extend(response.tool_messages)
         if response_parts:
             history.append(
-                ChatMessage(role=Role.ASSISTANT, content="".join(response_parts))
+                ChatMessage(
+                    role=Role.ASSISTANT,
+                    content="".join(response_parts),
+                    escalations=response.escalations if response else 0,
+                    routing_state=response.routing_state if response else None,
+                )
             )
+        if response and response.end_conversation:
+            break
 
         print()  # newline after response
 
